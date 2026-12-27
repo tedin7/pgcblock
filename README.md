@@ -10,7 +10,7 @@ Independent project, not part of Blood.
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-pgcblock@v0.1.0
+blood pkg add github:tedin7/blood-pgcblock@v0.1.1 --name=pgcblock
 ```
 
 ## Usage
