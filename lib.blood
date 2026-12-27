@@ -1,0 +1,274 @@
+/// Pure-Blood, zero-FFI, capability-free (`caps: []`) library implementing:
+///
+/// 1. `BCBLK2` per-column ZSTD micro-block codec with an inline column directory
+///    designed for PostgreSQL `STORAGE EXTERNAL` single-column slicing
+///    (`SELECT substring(payload FROM off FOR len)` / `detoast_attr_slice`).
+/// 2. `CanonicalRow` deterministic binary row encoder (mandatory NULL tags,
+///    canonical IEEE-754 floats, microsecond `timestamptz`, JCS key-sorted
+///    whitespace-free `jsonb`) and `MultisetHash128` (128-bit additive
+///    BLAKE3 multiset hash modulo `2^128`).
+///
+/// Zero unsafe code, zero FFI, zero capabilities (`caps: []`).
+namespace pgcblock
+
+/// Default maximum rows per `BCBLK2` micro-block (65,536).
+pub const DEFAULT_MAX_ROWS: u64 = 65_536u64
+
+/// Default maximum columns per `BCBLK2` micro-block (1,024).
+pub const DEFAULT_MAX_COLS: u64 = 1_024u64
+
+/// Default maximum uncompressed bytes allowed per column stream (64 MiB).
+pub const DEFAULT_MAX_UNCOMPRESSED_BYTES: u64 = 67_108_864u64
+
+/// Default maximum dictionary entries in a single `DictStr` column (65,536).
+pub const DEFAULT_MAX_DICT_ENTRIES: u64 = 65_536u64
+
+/// Default maximum byte length of a single string entry or text field (16 MiB).
+pub const DEFAULT_MAX_STRING_BYTES: u64 = 16_777_216u64
+
+/// Default maximum nesting depth accepted by the JCS JSON canonicalizer (128).
+pub const DEFAULT_MAX_JSON_DEPTH: u64 = 128u64
+
+/// Safety bounds applied to all untrusted codec and canonicalization inputs.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_rows: u64
+    pub max_cols: u64
+    pub max_uncompressed_bytes: u64
+    pub max_dict_entries: u64
+    pub max_string_bytes: u64
+    pub max_json_depth: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_rows: DEFAULT_MAX_ROWS
+        max_cols: DEFAULT_MAX_COLS
+        max_uncompressed_bytes: DEFAULT_MAX_UNCOMPRESSED_BYTES
+        max_dict_entries: DEFAULT_MAX_DICT_ENTRIES
+        max_string_bytes: DEFAULT_MAX_STRING_BYTES
+        max_json_depth: DEFAULT_MAX_JSON_DEPTH
+    }
+}
+
+/// Typed error returned by `BCBLK2` codec and `CanonicalRow`/`MultisetHash128` APIs.
+@derive(Eq, Show)
+pub enum Error {
+    BadMagic
+    UnsupportedVersion { version: u16 }
+    UnsupportedFlags { flags: u16 }
+    UnknownColumnKind { code: u8 }
+    UnsupportedCodec { code: u8 }
+    ColumnKindMismatch { expected: ColumnKind, found: ColumnKind }
+    TooManyRows { count: u64, max: u64 }
+    TooManyColumns { count: u64, max: u64 }
+    RowCountMismatch { expected: u32, found: u32 }
+    DuplicateColumnId { col_id: u16 }
+    ColumnNotFound { col_id: u16 }
+    DirectoryTruncated
+    DirectoryTrailingBytes
+    SliceOutOfBounds { offset: u64, len: u64, payload_len: u64 }
+    PayloadTooLarge { size: u64, max: u64 }
+    LengthOverflow
+    CompressFailed { detail: str }
+    DecompressFailed { detail: str }
+    DecompressedSizeMismatch { expected: u64, actual: u64 }
+    TruncatedStream
+    TrailingBytes
+    BadVarint
+    BadBitmapPadding
+    InvalidDictIndex { index: u32, dict_len: u32 }
+    TooManyDictEntries { count: u64, max: u64 }
+    InvalidBoolTag { tag: u8 }
+    InvalidUtf8
+    NonNullCountMismatch { expected: u32, found: u32 }
+    InvalidJson { detail: str }
+    JsonDepthExceeded { max: u64 }
+    InvalidHashLength { len: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal little-endian binary reader / writer helpers
+// ---------------------------------------------------------------------------
+
+fn read_u8_at(bytes: [u8], pos: u64) -> (u8, u64) fails { Error } {
+    if pos >= bytes.len() {
+        fail .TruncatedStream
+    }
+    (bytes[pos], pos + 1u64)
+}
+
+fn read_u16_le_at(bytes: [u8], pos: u64) -> (u16, u64) fails { Error } {
+    if pos > bytes.len() || bytes.len() - pos < 2u64 {
+        fail .TruncatedStream
+    }
+    let b0 = std.u8.to_u16(bytes[pos])
+    let b1 = std.u8.to_u16(bytes[pos + 1u64])
+    (b0 | (b1 << 8u16), pos + 2u64)
+}
+
+fn read_u32_le_at(bytes: [u8], pos: u64) -> (u32, u64) fails { Error } {
+    if pos > bytes.len() || bytes.len() - pos < 4u64 {
+        fail .TruncatedStream
+    }
+    let b0 = std.u8.to_u32(bytes[pos])
+    let b1 = std.u8.to_u32(bytes[pos + 1u64])
+    let b2 = std.u8.to_u32(bytes[pos + 2u64])
+    let b3 = std.u8.to_u32(bytes[pos + 3u64])
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32), pos + 4u64)
+}
+
+fn read_u64_le_at(bytes: [u8], pos: u64) -> (u64, u64) fails { Error } {
+    if pos > bytes.len() || bytes.len() - pos < 8u64 {
+        fail .TruncatedStream
+    }
+    let b0 = std.u8.to_u64(bytes[pos])
+    let b1 = std.u8.to_u64(bytes[pos + 1u64])
+    let b2 = std.u8.to_u64(bytes[pos + 2u64])
+    let b3 = std.u8.to_u64(bytes[pos + 3u64])
+    let b4 = std.u8.to_u64(bytes[pos + 4u64])
+    let b5 = std.u8.to_u64(bytes[pos + 5u64])
+    let b6 = std.u8.to_u64(bytes[pos + 6u64])
+    let b7 = std.u8.to_u64(bytes[pos + 7u64])
+    let v = b0
+        | (b1 << 8u64)
+        | (b2 << 16u64)
+        | (b3 << 24u64)
+        | (b4 << 32u64)
+        | (b5 << 40u64)
+        | (b6 << 48u64)
+        | (b7 << 56u64)
+    (v, pos + 8u64)
+}
+
+fn read_i64_le_at(bytes: [u8], pos: u64) -> (i64, u64) fails { Error } {
+    let (v, next) = read_u64_le_at(bytes, pos)?
+    (std.u64.to_i64(v), next)
+}
+
+fn read_i32_le_at(bytes: [u8], pos: u64) -> (i32, u64) fails { Error } {
+    let (v, next) = read_u32_le_at(bytes, pos)?
+    (std.u32.to_i32(v), next)
+}
+
+fn checked_u32(n: u64) -> u32 fails { Error } {
+    if n > 0xffff_ffffu64 {
+        fail .LengthOverflow
+    }
+    std.u64.to_u32(n)
+}
+
+// ---------------------------------------------------------------------------
+// ZigZag + unsigned LEB128 varint helpers (exact over full i64/i32 range)
+// ---------------------------------------------------------------------------
+
+fn zigzag_encode_i64(x: i64) -> u64 {
+    let ux = std.i64.to_u64(x)
+    if x < 0i64 {
+        std.u64.wrapping_sub(std.u64.wrapping_sub(0u64, ux) << 1u64, 1u64)
+    } else {
+        ux << 1u64
+    }
+}
+
+fn zigzag_decode_i64(z: u64) -> i64 {
+    if (z & 1u64) == 0u64 {
+        std.u64.to_i64(z >> 1u64)
+    } else {
+        let mag = std.u64.wrapping_add(z >> 1u64, 1u64)
+        std.u64.to_i64(std.u64.wrapping_sub(0u64, mag))
+    }
+}
+
+fn zigzag_encode_i32(x: i32) -> u64 {
+    let ux = std.u32.to_u64(std.i32.to_u32(x))
+    if x < 0i32 {
+        let mag = std.u32.to_u64(std.u32.wrapping_sub(0u32, std.i32.to_u32(x)))
+        std.u64.wrapping_sub(mag << 1u64, 1u64)
+    } else {
+        ux << 1u64
+    }
+}
+
+fn zigzag_decode_i32(z: u64) -> i32 fails { Error } {
+    if z > 0xffff_ffffu64 {
+        fail .BadVarint
+    }
+    let z32 = std.u64.to_u32(z)
+    if (z32 & 1u32) == 0u32 {
+        std.u32.to_i32(z32 >> 1u32)
+    } else {
+        let mag = std.u32.wrapping_add(z32 >> 1u32, 1u32)
+        std.u32.to_i32(std.u32.wrapping_sub(0u32, mag))
+    }
+}
+
+fn push_varint_u64(mut out: Vec<u8>, val: u64) {
+    let cur = val
+    loop {
+        if cur < 0x80u64 {
+            out.push_byte(std.u64.to_u8(cur))
+            break
+        }
+        out.push_byte(std.u64.to_u8((cur & 0x7fu64) | 0x80u64))
+        cur = cur >> 7u64
+    }
+}
+
+fn read_varint_u64(bytes: [u8], pos: u64) -> (u64, u64) fails { Error } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    let cur = pos
+    loop {
+        if cur >= bytes.len() {
+            fail .TruncatedStream
+        }
+        let b = bytes[cur]
+        cur = cur + 1u64
+        if shift == 63u64 && (b & 0xfeu8) != 0u8 {
+            fail .BadVarint
+        }
+        acc = acc | (std.u8.to_u64(b & 0x7fu8) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (acc, cur)
+        }
+        shift = shift + 7u64
+        if shift > 63u64 {
+            fail .BadVarint
+        }
+    }
+}
+
+fn bitmap_byte_len(row_count: u64) -> u64 {
+    if row_count == 0u64 {
+        0u64
+    } else {
+        ((row_count - 1u64) >> 3u64) + 1u64
+    }
+}
+
+fn check_bitmap_padding(bytes: [u8], start: u64, row_count: u64) fails { Error } {
+    let nbytes = bitmap_byte_len(row_count)
+    if start > bytes.len() || bytes.len() - start < nbytes {
+        fail .TruncatedStream
+    }
+    let rem = row_count & 7u64
+    if rem != 0u64 {
+        let last = bytes[start + nbytes - 1u64]
+        let mask = std.u64.to_u8(0xffu64 << rem)
+        if (last & mask) != 0u8 {
+            fail .BadBitmapPadding
+        }
+    }
+}
+
+fn fmt_err<T: std.Show>(e: T) -> str {
+    let s = ""
+    e.show(mut s)
+    s
+}
+
+fn bitmap_get(bytes: [u8], start: u64, idx: u64) -> bool {
+    let byte = bytes[start + (idx >> 3u64)]
+    ((byte >> std.u64.to_u8(idx & 7u64)) & 1u8) != 0u8
+}

@@ -1,0 +1,970 @@
+/// `BCBLK2` per-column ZSTD micro-block codec.
+///
+/// Layout:
+/// - `col_directory`: compact header + fixed 16-byte entry per column:
+///   - `[0..6]`  magic `"BCBLK2"`
+///   - `[6..8]`  version `u16` LE (= 2)
+///   - `[8..12]` `row_count` `u32` LE (`0..=max_rows`)
+///   - `[12..14]` `col_count` `u16` LE (`0..=max_cols`)
+///   - `[14..16]` `flags` `u16` LE (= 0)
+///   - Followed by `col_count` entries of 16 bytes each:
+///     - `col_id: u16` LE
+///     - `col_kind: u8` (`1..=7`)
+///     - `codec: u8` (`1` = ZSTD)
+///     - `byte_offset: u32` LE (0-indexed offset into `payload`)
+///     - `byte_len: u32` LE (exact compressed length in `payload`)
+///     - `raw_len: u32` LE (exact uncompressed byte length)
+/// - `payload`: concatenated independently ZSTD-compressed column streams.
+///
+/// Every column stream embeds its own `row_count: u32` LE header so any single
+/// column sliced via PostgreSQL `SELECT substring(payload FROM off+1 FOR len)`
+/// (`detoast_attr_slice`) can be decoded with `decode_column(slice, col_kind)`
+/// without reading any other column in the block.
+namespace pgcblock
+
+pub const BCBLK2_MAGIC: [u8; 6] = [0x42u8, 0x43u8, 0x42u8, 0x4cu8, 0x4bu8, 0x32u8]
+pub const BCBLK2_VERSION: u16 = 2u16
+pub const BCBLK2_FLAGS_NONE: u16 = 0u16
+pub const DIR_HEADER_SIZE: u64 = 16u64
+pub const DIR_ENTRY_SIZE: u64 = 16u64
+pub const CODEC_ZSTD: u8 = 1u8
+
+/// Supported typed column encodings in `BCBLK2`.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    I64Delta
+    I64Delta2
+    DictStr
+    BoolBitmap
+    I32Delta
+    OptI32
+    F64Raw
+}
+
+pub fn ColumnKind.to_tag(k: ColumnKind) -> u8 {
+    match k {
+        .I64Delta => 1u8
+        .I64Delta2 => 2u8
+        .DictStr => 3u8
+        .BoolBitmap => 4u8
+        .I32Delta => 5u8
+        .OptI32 => 6u8
+        .F64Raw => 7u8
+    }
+}
+
+pub fn ColumnKind.from_tag(code: u8) -> ColumnKind fails { Error } {
+    match code {
+        1u8 => .I64Delta
+        2u8 => .I64Delta2
+        3u8 => .DictStr
+        4u8 => .BoolBitmap
+        5u8 => .I32Delta
+        6u8 => .OptI32
+        7u8 => .F64Raw
+        _ => fail .UnknownColumnKind { code: code }
+    }
+}
+
+/// Typed column payload values for encoding and decoding.
+pub enum ColumnData {
+    I64Delta { values: Vec<i64> }
+    I64Delta2 { values: Vec<i64> }
+    DictStr { values: Vec<Option<str>> }
+    BoolBitmap { values: Vec<bool> }
+    I32Delta { values: Vec<i32> }
+    OptI32 { values: Vec<Option<i32>> }
+    F64Raw { values: Vec<Option<f64>> }
+}
+
+pub fn ColumnData.kind(d: view ColumnData) -> ColumnKind {
+    match d {
+        .I64Delta { .. } => .I64Delta
+        .I64Delta2 { .. } => .I64Delta2
+        .DictStr { .. } => .DictStr
+        .BoolBitmap { .. } => .BoolBitmap
+        .I32Delta { .. } => .I32Delta
+        .OptI32 { .. } => .OptI32
+        .F64Raw { .. } => .F64Raw
+    }
+}
+
+pub fn ColumnData.row_count(d: view ColumnData) -> u64 {
+    match d {
+        .I64Delta { values } => values.len()
+        .I64Delta2 { values } => values.len()
+        .DictStr { values } => values.len()
+        .BoolBitmap { values } => values.len()
+        .I32Delta { values } => values.len()
+        .OptI32 { values } => values.len()
+        .F64Raw { values } => values.len()
+    }
+}
+
+/// A column paired with its stable caller-assigned `col_id`.
+pub struct BlockColumn {
+    pub col_id: u16
+    pub data: ColumnData
+}
+
+/// Parsed single entry from a `BCBLK2` column directory.
+@derive(Copy, Eq, Show)
+pub struct DirEntry {
+    pub col_id: u16
+    pub kind: ColumnKind
+    pub codec: u8
+    pub byte_offset: u32
+    pub byte_len: u32
+    pub raw_len: u32
+}
+
+/// Helper returning 1-indexed `(from, len)` arguments for PostgreSQL
+/// `SELECT substring(payload FROM from FOR len)` (`detoast_attr_slice`).
+pub fn DirEntry.pg_substring_range(e: DirEntry) -> (u64, u64) {
+    (std.u32.to_u64(e.byte_offset) + 1u64, std.u32.to_u64(e.byte_len))
+}
+
+/// Parsed `BCBLK2` block directory.
+pub struct BlockDirectory {
+    pub version: u16
+    pub row_count: u32
+    pub flags: u16
+    pub entries: Vec<DirEntry>
+}
+
+pub fn BlockDirectory.find_column(d: view BlockDirectory, col_id: u16) -> Option<DirEntry> {
+    let n = d.entries.len()
+    for i in 0..n {
+        if d.entries[i].col_id == col_id {
+            return .Some(d.entries[i])
+        }
+    }
+    .None
+}
+
+/// Encoded `BCBLK2` micro-block ready for storage in PostgreSQL.
+pub struct EncodedBlock {
+    pub payload: Vec<u8>
+    pub col_directory: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Per-column raw stream encoders
+// ---------------------------------------------------------------------------
+
+priv fn encode_i64_delta_raw(values: [i64]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let out = Vec.with_capacity<u8>(4u64 + n * 2u64)
+    out.push_u32_le(checked_u32(n)?)
+    if n > 0u64 {
+        out.push_u64_le(std.i64.to_u64(values[0u64]))
+        let prev = values[0u64]
+        for i in 1..n {
+            let v = values[i]
+            let delta = std.i64.wrapping_sub(v, prev)
+            push_varint_u64(mut out, zigzag_encode_i64(delta))
+            prev = v
+        }
+    }
+    out
+}
+
+priv fn decode_i64_delta_raw(raw: [u8], limits: Limits) -> Vec<i64> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let out = Vec.with_capacity<i64>(n)
+    if n > 0u64 {
+        let (first, next) = read_i64_le_at(raw, pos)?
+        pos = next
+        out.push(first)
+        let prev = first
+        for _ in 1..n {
+            let (zz, next2) = read_varint_u64(raw, pos)?
+            pos = next2
+            let delta = zigzag_decode_i64(zz)
+            let v = std.i64.wrapping_add(prev, delta)
+            out.push(v)
+            prev = v
+        }
+    }
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+priv fn encode_i64_delta2_raw(values: [i64]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let out = Vec.with_capacity<u8>(4u64 + n * 2u64)
+    out.push_u32_le(checked_u32(n)?)
+    if n > 0u64 {
+        out.push_u64_le(std.i64.to_u64(values[0u64]))
+    }
+    if n > 1u64 {
+        let d0 = std.i64.wrapping_sub(values[1u64], values[0u64])
+        push_varint_u64(mut out, zigzag_encode_i64(d0))
+        let prev = values[1u64]
+        let prev_d = d0
+        for i in 2..n {
+            let v = values[i]
+            let d = std.i64.wrapping_sub(v, prev)
+            let dd = std.i64.wrapping_sub(d, prev_d)
+            push_varint_u64(mut out, zigzag_encode_i64(dd))
+            prev = v
+            prev_d = d
+        }
+    }
+    out
+}
+
+priv fn decode_i64_delta2_raw(raw: [u8], limits: Limits) -> Vec<i64> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let out = Vec.with_capacity<i64>(n)
+    if n > 0u64 {
+        let (v0, next) = read_i64_le_at(raw, pos)?
+        pos = next
+        out.push(v0)
+        if n > 1u64 {
+            let (zz0, next1) = read_varint_u64(raw, pos)?
+            pos = next1
+            let d0 = zigzag_decode_i64(zz0)
+            let v1 = std.i64.wrapping_add(v0, d0)
+            out.push(v1)
+            let prev = v1
+            let prev_d = d0
+            for _ in 2..n {
+                let (zz, next2) = read_varint_u64(raw, pos)?
+                pos = next2
+                let dd = zigzag_decode_i64(zz)
+                let d = std.i64.wrapping_add(prev_d, dd)
+                let v = std.i64.wrapping_add(prev, d)
+                out.push(v)
+                prev = v
+                prev_d = d
+            }
+        }
+    }
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+priv fn encode_dict_str_raw(values: [Option<str>], limits: Limits) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let has_nulls = false
+    let dict_map = Map.new<str, u32>()
+    let dict_list = Vec.new<str>()
+    let indices = Vec.with_capacity<u32>(n)
+
+    for i in 0..n {
+        match values[i] {
+            .None => {
+                has_nulls = true
+            }
+            .Some(s) => {
+                let sb = std.bytes.of_str(s)
+                if sb.len() > limits.max_string_bytes {
+                    fail .PayloadTooLarge { size: sb.len(), max: limits.max_string_bytes }
+                }
+                match dict_map.get_cloned_str(s) {
+                    .Some(idx) => {
+                        indices.push(idx)
+                    }
+                    .None => {
+                        let new_len = dict_list.len() + 1u64
+                        if new_len > limits.max_dict_entries {
+                            fail .TooManyDictEntries { count: new_len, max: limits.max_dict_entries }
+                        }
+                        let idx = checked_u32(dict_list.len())?
+                        dict_map.insert(s.clone(), idx)
+                        dict_list.push(s.clone())
+                        indices.push(idx)
+                    }
+                }
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(9u64 + n * 2u64)
+    out.push_u32_le(checked_u32(n)?)
+    out.push_byte(if has_nulls { 1u8 } else { 0u8 })
+    out.push_u32_le(checked_u32(dict_list.len())?)
+
+    let dlen = dict_list.len()
+    for i in 0..dlen {
+        let sb = std.bytes.of_str(dict_list[i])
+        out.push_u32_le(checked_u32(sb.len())?)
+        out.push_bytes(sb.view_of())
+    }
+
+    if has_nulls {
+        let bmlen = bitmap_byte_len(n)
+        for bi in 0..bmlen {
+            let byte: u8 = 0u8
+            let base = bi << 3u64
+            for bit in 0..8u64 {
+                let row = base + bit
+                if row >= n {
+                    break
+                }
+                match values[row] {
+                    .Some(_) => {
+                        byte = byte | (1u8 << std.u64.to_u8(bit))
+                    }
+                    .None => {}
+                }
+            }
+            out.push_byte(byte)
+        }
+    }
+
+    let ilen = indices.len()
+    for i in 0..ilen {
+        push_varint_u64(mut out, std.u32.to_u64(indices[i]))
+    }
+    out
+}
+
+priv fn decode_dict_str_raw(raw: [u8], limits: Limits) -> Vec<Option<str>> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let (has_nulls_tag, pos2) = read_u8_at(raw, pos)?
+    pos = pos2
+    let has_nulls = match has_nulls_tag {
+        0u8 => false
+        1u8 => true
+        _ => fail .InvalidBoolTag { tag: has_nulls_tag }
+    }
+    let (dict_len32, pos3) = read_u32_le_at(raw, pos)?
+    pos = pos3
+    let dict_len = std.u32.to_u64(dict_len32)
+    if dict_len > limits.max_dict_entries {
+        fail .TooManyDictEntries { count: dict_len, max: limits.max_dict_entries }
+    }
+
+    let dict = Vec.with_capacity<str>(dict_len)
+    for _ in 0..dict_len {
+        let (slen32, next_pos) = read_u32_le_at(raw, pos)?
+        pos = next_pos
+        let slen = std.u32.to_u64(slen32)
+        if slen > limits.max_string_bytes {
+            fail .PayloadTooLarge { size: slen, max: limits.max_string_bytes }
+        }
+        if pos > raw.len() || raw.len() - pos < slen {
+            fail .TruncatedStream
+        }
+        let sbuf = std.bytes.Bytes.with_capacity(slen)
+        sbuf.push_bytes(raw[pos..(pos + slen)])
+        let s = sbuf.into_str() catch {
+            std.Malformed { .. } => fail .InvalidUtf8
+        }
+        dict.push(s)
+        pos = pos + slen
+    }
+
+    let bm_start = pos
+    if has_nulls {
+        check_bitmap_padding(raw, bm_start, n)?
+        pos = bm_start + bitmap_byte_len(n)
+    }
+
+    let out = Vec.with_capacity<Option<str>>(n)
+    for row in 0..n {
+        if has_nulls && !bitmap_get(raw, bm_start, row) {
+            out.push(.None)
+        } else {
+            let (idx64, next_pos) = read_varint_u64(raw, pos)?
+            pos = next_pos
+            if idx64 >= dict_len {
+                let idx32 = if idx64 > 0xffff_ffffu64 { 0xffff_ffffu32 } else { std.u64.to_u32(idx64) }
+                fail .InvalidDictIndex { index: idx32, dict_len: dict_len32 }
+            }
+            out.push(.Some(dict[idx64].clone()))
+        }
+    }
+
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+priv fn encode_bool_bitmap_raw(values: [bool]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let bmlen = bitmap_byte_len(n)
+    let out = Vec.with_capacity<u8>(4u64 + bmlen)
+    out.push_u32_le(checked_u32(n)?)
+    for bi in 0..bmlen {
+        let byte: u8 = 0u8
+        let base = bi << 3u64
+        for bit in 0..8u64 {
+            let row = base + bit
+            if row >= n {
+                break
+            }
+            if values[row] {
+                byte = byte | (1u8 << std.u64.to_u8(bit))
+            }
+        }
+        out.push_byte(byte)
+    }
+    out
+}
+
+priv fn decode_bool_bitmap_raw(raw: [u8], limits: Limits) -> Vec<bool> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    check_bitmap_padding(raw, pos, n)?
+    let end = pos + bitmap_byte_len(n)
+    if end != raw.len() {
+        fail .TrailingBytes
+    }
+    let out = Vec.with_capacity<bool>(n)
+    for row in 0..n {
+        out.push(bitmap_get(raw, pos, row))
+    }
+    out
+}
+
+priv fn encode_i32_delta_raw(values: [i32]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let out = Vec.with_capacity<u8>(4u64 + n * 2u64)
+    out.push_u32_le(checked_u32(n)?)
+    if n > 0u64 {
+        out.push_u32_le(std.i32.to_u32(values[0u64]))
+        let prev = values[0u64]
+        for i in 1..n {
+            let v = values[i]
+            let delta = std.i32.wrapping_sub(v, prev)
+            push_varint_u64(mut out, zigzag_encode_i32(delta))
+            prev = v
+        }
+    }
+    out
+}
+
+priv fn decode_i32_delta_raw(raw: [u8], limits: Limits) -> Vec<i32> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let out = Vec.with_capacity<i32>(n)
+    if n > 0u64 {
+        let (first, next) = read_i32_le_at(raw, pos)?
+        pos = next
+        out.push(first)
+        let prev = first
+        for _ in 1..n {
+            let (zz, next2) = read_varint_u64(raw, pos)?
+            pos = next2
+            let delta = zigzag_decode_i32(zz)?
+            let v = std.i32.wrapping_add(prev, delta)
+            out.push(v)
+            prev = v
+        }
+    }
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+priv fn encode_opt_i32_raw(values: [Option<i32>]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let bmlen = bitmap_byte_len(n)
+    let out = Vec.with_capacity<u8>(8u64 + bmlen + n * 2u64)
+    out.push_u32_le(checked_u32(n)?)
+
+    let non_null: u64 = 0u64
+    for bi in 0..bmlen {
+        let byte: u8 = 0u8
+        let base = bi << 3u64
+        for bit in 0..8u64 {
+            let row = base + bit
+            if row >= n {
+                break
+            }
+            match values[row] {
+                .Some(_) => {
+                    byte = byte | (1u8 << std.u64.to_u8(bit))
+                    non_null = non_null + 1u64
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(byte)
+    }
+
+    out.push_u32_le(checked_u32(non_null)?)
+    let first_seen = false
+    let prev: i32 = 0i32
+    for i in 0..n {
+        match values[i] {
+            .None => {}
+            .Some(v) => {
+                if !first_seen {
+                    out.push_u32_le(std.i32.to_u32(v))
+                    first_seen = true
+                } else {
+                    let delta = std.i32.wrapping_sub(v, prev)
+                    push_varint_u64(mut out, zigzag_encode_i32(delta))
+                }
+                prev = v
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_opt_i32_raw(raw: [u8], limits: Limits) -> Vec<Option<i32>> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let bm_start = pos
+    check_bitmap_padding(raw, bm_start, n)?
+    pos = bm_start + bitmap_byte_len(n)
+
+    let (non_null32, pos2) = read_u32_le_at(raw, pos)?
+    pos = pos2
+
+    let expected_nn: u64 = 0u64
+    for row in 0..n {
+        if bitmap_get(raw, bm_start, row) {
+            expected_nn = expected_nn + 1u64
+        }
+    }
+    if expected_nn != std.u32.to_u64(non_null32) {
+        fail .NonNullCountMismatch { expected: checked_u32(expected_nn)?, found: non_null32 }
+    }
+
+    let out = Vec.with_capacity<Option<i32>>(n)
+    let first_seen = false
+    let prev: i32 = 0i32
+    for row in 0..n {
+        if !bitmap_get(raw, bm_start, row) {
+            out.push(.None)
+        } else if !first_seen {
+            let (v, next) = read_i32_le_at(raw, pos)?
+            pos = next
+            prev = v
+            first_seen = true
+            out.push(.Some(v))
+        } else {
+            let (zz, next) = read_varint_u64(raw, pos)?
+            pos = next
+            let delta = zigzag_decode_i32(zz)?
+            let v = std.i32.wrapping_add(prev, delta)
+            prev = v
+            out.push(.Some(v))
+        }
+    }
+
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+priv fn encode_f64_raw(values: [Option<f64>]) -> Vec<u8> fails { Error } {
+    let n = values.len()
+    let has_nulls = for i in 0..n {
+        match values[i] {
+            .None => break true
+            .Some(_) => {}
+        }
+    } else {
+        false
+    }
+    let bmlen = if has_nulls { bitmap_byte_len(n) } else { 0u64 }
+    let out = Vec.with_capacity<u8>(5u64 + bmlen + n * 8u64)
+    out.push_u32_le(checked_u32(n)?)
+    out.push_byte(if has_nulls { 1u8 } else { 0u8 })
+    if has_nulls {
+        for bi in 0..bmlen {
+            let byte: u8 = 0u8
+            let base = bi << 3u64
+            for bit in 0..8u64 {
+                let row = base + bit
+                if row >= n {
+                    break
+                }
+                match values[row] {
+                    .Some(_) => {
+                        byte = byte | (1u8 << std.u64.to_u8(bit))
+                    }
+                    .None => {}
+                }
+            }
+            out.push_byte(byte)
+        }
+    }
+    for i in 0..n {
+        match values[i] {
+            .None => {}
+            .Some(v) => {
+                out.push_u64_le(std.f64.to_bits(v))
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_f64_raw(raw: [u8], limits: Limits) -> Vec<Option<f64>> fails { Error } {
+    let (n32, pos) = read_u32_le_at(raw, 0u64)?
+    let n = std.u32.to_u64(n32)
+    if n > limits.max_rows {
+        fail .TooManyRows { count: n, max: limits.max_rows }
+    }
+    let (has_nulls_tag, pos2) = read_u8_at(raw, pos)?
+    pos = pos2
+    let has_nulls = match has_nulls_tag {
+        0u8 => false
+        1u8 => true
+        _ => fail .InvalidBoolTag { tag: has_nulls_tag }
+    }
+    let bm_start = pos
+    if has_nulls {
+        check_bitmap_padding(raw, bm_start, n)?
+        pos = bm_start + bitmap_byte_len(n)
+    }
+
+    let out = Vec.with_capacity<Option<f64>>(n)
+    for row in 0..n {
+        if has_nulls && !bitmap_get(raw, bm_start, row) {
+            out.push(.None)
+        } else {
+            let (bits, next) = read_u64_le_at(raw, pos)?
+            pos = next
+            out.push(.Some(std.f64.from_bits(bits)))
+        }
+    }
+    if pos != raw.len() {
+        fail .TrailingBytes
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ZSTD frame wrapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn zstd_compress_stream(raw: [u8], mut out: Vec<u8>) fails { Error } {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let enc = std.compress.zstd.Encoder.with_options(opts)
+    enc.push(raw, mut out)
+    enc.finish(mut out) catch {
+        e => fail .CompressFailed { detail: fmt_err(e) }
+    }
+}
+
+priv fn zstd_decompress_stream(slice: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    std.compress.zstd.decompress(slice, max_out) catch {
+        e => fail .DecompressFailed { detail: fmt_err(e) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public BCBLK2 Block & Single-Column API
+// ---------------------------------------------------------------------------
+
+/// Encodes a column batch into a `BCBLK2` micro-block (`payload` + `col_directory`)
+/// using `Limits.default()`.
+pub fn encode_block(columns: [BlockColumn]) -> EncodedBlock fails { Error } {
+    encode_block_with_limits(columns, Limits.default())?
+}
+
+/// Encodes a column batch into a `BCBLK2` micro-block under explicit safety limits.
+pub fn encode_block_with_limits(columns: [BlockColumn], limits: Limits) -> EncodedBlock fails { Error } {
+    let col_count = columns.len()
+    if col_count > limits.max_cols {
+        fail .TooManyColumns { count: col_count, max: limits.max_cols }
+    }
+
+    let row_count: u64 = if col_count == 0u64 { 0u64 } else { columns[0u64].data.row_count() }
+    if row_count > limits.max_rows {
+        fail .TooManyRows { count: row_count, max: limits.max_rows }
+    }
+    let row_count32 = checked_u32(row_count)?
+
+    // Validate unique column IDs and uniform row counts upfront.
+    for i in 0..col_count {
+        let rc = columns[i].data.row_count()
+        if rc != row_count {
+            fail .RowCountMismatch { expected: row_count32, found: checked_u32(rc)? }
+        }
+        let cid = columns[i].col_id
+        for j in (i + 1u64)..col_count {
+            if columns[j].col_id == cid {
+                fail .DuplicateColumnId { col_id: cid }
+            }
+        }
+    }
+
+    let col_directory = Vec.with_capacity<u8>(DIR_HEADER_SIZE + col_count * DIR_ENTRY_SIZE)
+    for bi in 0..6u64 {
+        col_directory.push_byte(BCBLK2_MAGIC[bi])
+    }
+    col_directory.push_u16_le(BCBLK2_VERSION)
+    col_directory.push_u32_le(row_count32)
+    col_directory.push_u16_le(std.u64.to_u16(col_count))
+    col_directory.push_u16_le(BCBLK2_FLAGS_NONE)
+
+    let payload = Vec.new<u8>()
+    for i in 0..col_count {
+        let col_id = columns[i].col_id
+        let kind = columns[i].data.kind()
+        let raw = match columns[i].data {
+            .I64Delta { values } => encode_i64_delta_raw(values.view_of())?
+            .I64Delta2 { values } => encode_i64_delta2_raw(values.view_of())?
+            .DictStr { values } => encode_dict_str_raw(values.view_of(), limits)?
+            .BoolBitmap { values } => encode_bool_bitmap_raw(values.view_of())?
+            .I32Delta { values } => encode_i32_delta_raw(values.view_of())?
+            .OptI32 { values } => encode_opt_i32_raw(values.view_of())?
+            .F64Raw { values } => encode_f64_raw(values.view_of())?
+        }
+        if raw.len() > limits.max_uncompressed_bytes {
+            fail .PayloadTooLarge { size: raw.len(), max: limits.max_uncompressed_bytes }
+        }
+        let offset = payload.len()
+        let offset32 = checked_u32(offset)?
+        let raw_len32 = checked_u32(raw.len())?
+        zstd_compress_stream(raw.view_of(), mut payload)?
+        let comp_len = payload.len() - offset
+        let comp_len32 = checked_u32(comp_len)?
+
+        col_directory.push_u16_le(col_id)
+        col_directory.push_byte(kind.to_tag())
+        col_directory.push_byte(CODEC_ZSTD)
+        col_directory.push_u32_le(offset32)
+        col_directory.push_u32_le(comp_len32)
+        col_directory.push_u32_le(raw_len32)
+    }
+
+    EncodedBlock {
+        payload: payload
+        col_directory: col_directory
+    }
+}
+
+/// Parses and validates a `BCBLK2` column directory using `Limits.default()`.
+pub fn parse_directory(dir: [u8]) -> BlockDirectory fails { Error } {
+    parse_directory_with_limits(dir, Limits.default())?
+}
+
+/// Parses and validates a `BCBLK2` column directory under explicit safety limits.
+pub fn parse_directory_with_limits(dir: [u8], limits: Limits) -> BlockDirectory fails { Error } {
+    if dir.len() < DIR_HEADER_SIZE {
+        fail .DirectoryTruncated
+    }
+    for bi in 0..6u64 {
+        if dir[bi] != BCBLK2_MAGIC[bi] {
+            fail .BadMagic
+        }
+    }
+    let (version, pos1) = read_u16_le_at(dir, 6u64)?
+    if version != BCBLK2_VERSION {
+        fail .UnsupportedVersion { version: version }
+    }
+    let (row_count, pos2) = read_u32_le_at(dir, pos1)?
+    if std.u32.to_u64(row_count) > limits.max_rows {
+        fail .TooManyRows { count: std.u32.to_u64(row_count), max: limits.max_rows }
+    }
+    let (col_count16, pos3) = read_u16_le_at(dir, pos2)?
+    let col_count = std.u16.to_u64(col_count16)
+    if col_count > limits.max_cols {
+        fail .TooManyColumns { count: col_count, max: limits.max_cols }
+    }
+    let (flags, pos4) = read_u16_le_at(dir, pos3)?
+    if flags != BCBLK2_FLAGS_NONE {
+        fail .UnsupportedFlags { flags: flags }
+    }
+
+    let expected_len = DIR_HEADER_SIZE + col_count * DIR_ENTRY_SIZE
+    if dir.len() < expected_len {
+        fail .DirectoryTruncated
+    }
+    if dir.len() > expected_len {
+        fail .DirectoryTrailingBytes
+    }
+
+    let entries = Vec.with_capacity<DirEntry>(col_count)
+    let pos = pos4
+    for i in 0..col_count {
+        let (col_id, p1) = read_u16_le_at(dir, pos)?
+        let (kind_tag, p2) = read_u8_at(dir, p1)?
+        let kind = ColumnKind.from_tag(kind_tag)?
+        let (codec, p3) = read_u8_at(dir, p2)?
+        if codec != CODEC_ZSTD {
+            fail .UnsupportedCodec { code: codec }
+        }
+        let (byte_offset, p4) = read_u32_le_at(dir, p3)?
+        let (byte_len, p5) = read_u32_le_at(dir, p4)?
+        let (raw_len, p6) = read_u32_le_at(dir, p5)?
+        pos = p6
+
+        if std.u32.to_u64(raw_len) > limits.max_uncompressed_bytes {
+            fail .PayloadTooLarge { size: std.u32.to_u64(raw_len), max: limits.max_uncompressed_bytes }
+        }
+        for j in 0..i {
+            if entries[j].col_id == col_id {
+                fail .DuplicateColumnId { col_id: col_id }
+            }
+        }
+        entries.push(DirEntry {
+            col_id: col_id
+            kind: kind
+            codec: codec
+            byte_offset: byte_offset
+            byte_len: byte_len
+            raw_len: raw_len
+        })
+    }
+
+    BlockDirectory {
+        version: version
+        row_count: row_count
+        flags: flags
+        entries: entries
+    }
+}
+
+/// Returns the compressed byte slice for one directory entry after checked bounds validation.
+pub fn slice_column(payload: [u8], entry: DirEntry) -> [u8] from { payload } fails { Error } {
+    let off = std.u32.to_u64(entry.byte_offset)
+    let len = std.u32.to_u64(entry.byte_len)
+    if off > payload.len() || payload.len() - off < len {
+        fail .SliceOutOfBounds {
+            offset: off
+            len: len
+            payload_len: payload.len()
+        }
+    }
+    payload[off..(off + len)]
+}
+
+/// Decodes a single independently ZSTD-compressed column slice (e.g. returned by
+/// PostgreSQL `SELECT substring(payload FROM off+1 FOR len)` / `detoast_attr_slice`)
+/// without reading any other column in the block, using `Limits.default()`.
+pub fn decode_column(slice: [u8], col_kind: ColumnKind) -> ColumnData fails { Error } {
+    decode_column_with_limits(slice, col_kind, Limits.default())?
+}
+
+/// Decodes a single column slice under explicit safety limits.
+pub fn decode_column_with_limits(
+    slice: [u8],
+    col_kind: ColumnKind,
+    limits: Limits,
+) -> ColumnData fails { Error } {
+    let raw = zstd_decompress_stream(slice, limits.max_uncompressed_bytes)?
+    decode_raw_with_kind(raw.view_of(), col_kind, limits)?
+}
+
+/// Decodes a single column by `col_id` from `(payload, dir)` without decompressing
+/// any other column in the block.
+pub fn decode_column_by_id(
+    payload: [u8],
+    dir: [u8],
+    col_id: u16,
+) -> ColumnData fails { Error } {
+    decode_column_by_id_with_limits(payload, dir, col_id, Limits.default())?
+}
+
+/// Decodes a single column by `col_id` under explicit safety limits.
+pub fn decode_column_by_id_with_limits(
+    payload: [u8],
+    dir: [u8],
+    col_id: u16,
+    limits: Limits,
+) -> ColumnData fails { Error } {
+    let parsed = parse_directory_with_limits(dir, limits)?
+    let entry = match parsed.find_column(col_id) {
+        .Some(e) => e
+        .None => fail .ColumnNotFound { col_id: col_id }
+    }
+    let slice = slice_column(payload, entry)?
+    let raw_limit = std.u32.to_u64(entry.raw_len)
+    if raw_limit > limits.max_uncompressed_bytes {
+        fail .PayloadTooLarge { size: raw_limit, max: limits.max_uncompressed_bytes }
+    }
+    let raw = zstd_decompress_stream(slice, raw_limit)?
+    if raw.len() != raw_limit {
+        fail .DecompressedSizeMismatch { expected: raw_limit, actual: raw.len() }
+    }
+    let col = decode_raw_with_kind(raw.view_of(), entry.kind, limits)?
+    let rc = col.row_count()
+    if rc != std.u32.to_u64(parsed.row_count) {
+        fail .RowCountMismatch { expected: parsed.row_count, found: checked_u32(rc)? }
+    }
+    col
+}
+
+priv fn decode_raw_with_kind(raw: [u8], col_kind: ColumnKind, limits: Limits) -> ColumnData fails { Error } {
+    match col_kind {
+        .I64Delta => .I64Delta { values: decode_i64_delta_raw(raw, limits)? }
+        .I64Delta2 => .I64Delta2 { values: decode_i64_delta2_raw(raw, limits)? }
+        .DictStr => .DictStr { values: decode_dict_str_raw(raw, limits)? }
+        .BoolBitmap => .BoolBitmap { values: decode_bool_bitmap_raw(raw, limits)? }
+        .I32Delta => .I32Delta { values: decode_i32_delta_raw(raw, limits)? }
+        .OptI32 => .OptI32 { values: decode_opt_i32_raw(raw, limits)? }
+        .F64Raw => .F64Raw { values: decode_f64_raw(raw, limits)? }
+    }
+}
+
+/// Decodes every column in a `BCBLK2` block using `Limits.default()`.
+pub fn decode_block(payload: [u8], dir: [u8]) -> Vec<BlockColumn> fails { Error } {
+    decode_block_with_limits(payload, dir, Limits.default())?
+}
+
+/// Decodes every column in a `BCBLK2` block under explicit safety limits.
+pub fn decode_block_with_limits(
+    payload: [u8],
+    dir: [u8],
+    limits: Limits,
+) -> Vec<BlockColumn> fails { Error } {
+    let parsed = parse_directory_with_limits(dir, limits)?
+    let n = parsed.entries.len()
+    let out = Vec.with_capacity<BlockColumn>(n)
+    for i in 0..n {
+        let entry = parsed.entries[i]
+        let slice = slice_column(payload, entry)?
+        let raw_limit = std.u32.to_u64(entry.raw_len)
+        if raw_limit > limits.max_uncompressed_bytes {
+            fail .PayloadTooLarge { size: raw_limit, max: limits.max_uncompressed_bytes }
+        }
+        let raw = zstd_decompress_stream(slice, raw_limit)?
+        if raw.len() != raw_limit {
+            fail .DecompressedSizeMismatch { expected: raw_limit, actual: raw.len() }
+        }
+        let col = decode_raw_with_kind(raw.view_of(), entry.kind, limits)?
+        let rc = col.row_count()
+        if rc != std.u32.to_u64(parsed.row_count) {
+            fail .RowCountMismatch { expected: parsed.row_count, found: checked_u32(rc)? }
+        }
+        out.push(BlockColumn {
+            col_id: entry.col_id
+            data: col
+        })
+    }
+    out
+}

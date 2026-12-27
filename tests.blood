@@ -1,0 +1,956 @@
+/// Gate 3 adversarial test suite for `pgcblock`.
+namespace pgcblock
+
+fn expect_err_decode_block(payload: [u8], dir: [u8], msg: str) -> Error {
+    let _ = decode_block(payload, dir) catch {
+        e => return e
+    }
+    dbg(msg.clone())
+    assert(false)
+    Error.BadMagic
+}
+
+fn assert_err_decode_block(payload: [u8], dir: [u8], msg: str) {
+    let err = expect_err_decode_block(payload, dir, msg)
+    assert(fmt_err(err).len() > 0u64)
+}
+
+fn expect_err_decode_column(slice: [u8], kind: ColumnKind, msg: str) -> Error {
+    let _ = decode_column(slice, kind) catch {
+        e => return e
+    }
+    dbg(msg.clone())
+    assert(false)
+    Error.BadMagic
+}
+
+fn assert_err_decode_column(slice: [u8], kind: ColumnKind, msg: str) {
+    let err = expect_err_decode_column(slice, kind, msg)
+    assert(fmt_err(err).len() > 0u64)
+}
+
+fn expect_err_json(raw: str, msg: str) -> Error {
+    let _ = canonicalize_json(raw) catch {
+        e => return e
+    }
+    dbg(msg.clone())
+    assert(false)
+    Error.BadMagic
+}
+
+fn assert_err_json(raw: str, msg: str) {
+    let err = expect_err_json(raw, msg)
+    assert(fmt_err(err).len() > 0u64)
+}
+
+fn bytes_to_str(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    out.into_str() catch {
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn build_sample_block() -> (EncodedBlock, Vec<BlockColumn>) {
+    let ids = Vec.new<i64>()
+    let ts = Vec.new<i64>()
+    let strs = Vec.new<Option<str>>()
+    let flags = Vec.new<bool>()
+    let ints = Vec.new<i32>()
+    let opts = Vec.new<Option<i32>>()
+    let floats = Vec.new<Option<f64>>()
+
+    // 13 rows covering NULLs, empty strings, UTF-8 emojis, negative deltas,
+    // duplicates, i64/i32 extremes, -0.0, +0.0, Inf, -Inf, and distinct NaNs.
+    let base_ts: i64 = 1_760_000_000_000_000i64
+    let sample_ids: [i64; 13] = [
+        1000i64, 1001i64, 1005i64, 999i64, 50000i64,
+        -42i64, -9_223_372_036_854_775_808i64, 9_223_372_036_854_775_807i64,
+        0i64, 10i64, 10i64, 9i64, 123456789012345i64
+    ]
+    let sample_ts_deltas: [i64; 13] = [
+        0i64, 1_000_000i64, 2_000_000i64, 3_000_000i64, 2_500_000i64,
+        2_000_000i64, 10_000_000i64, 9_999_999i64, 10_000_001i64,
+        10_000_000i64, 10_000_000i64, 5_000_000i64, 42_000_000i64
+    ]
+    let sample_strs: [Option<str>; 13] = [
+        .Some("alpha"),
+        .None,
+        .Some(""),
+        .Some("alpha"),
+        .Some("🚄🇮🇹 café"),
+        .Some("alpha"),
+        .Some("🚄🇮🇹 café"),
+        .None,
+        .Some("omega"),
+        .Some(""),
+        .Some("omega"),
+        .Some("line1\nline2\t\"quoted\""),
+        .Some("beta")
+    ]
+    let sample_flags: [bool; 13] = [
+        true, false, true, true, false, false, true, false, true, true, false, true, false
+    ]
+    let sample_ints: [i32; 13] = [
+        0i32, 1i32, -1i32, 100i32, -500i32, 2_147_483_647i32, -2_147_483_648i32,
+        0i32, 42i32, 42i32, 41i32, 40i32, 999_999i32
+    ]
+    let sample_opts: [Option<i32>; 13] = [
+        .None, .Some(10i32), .Some(15i32), .None, .Some(-20i32),
+        .Some(2_147_483_647i32), .Some(-2_147_483_648i32), .None, .Some(0i32),
+        .Some(0i32), .None, .Some(-1i32), .Some(7i32)
+    ]
+    let nan_a = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+    let nan_b = std.f64.from_bits(0x7ff8_1234_5678_9abcu64)
+    let sample_floats: [Option<f64>; 13] = [
+        .Some(0.0), .Some(-0.0), .None, .Some(3.141592653589793),
+        .Some(-42.5), .Some(std.f64.INFINITY), .Some(std.f64.NEG_INFINITY),
+        .Some(nan_a), .Some(nan_b), .None, .Some(1.0e-308), .Some(1.0e308), .Some(42.0)
+    ]
+
+    for i in 0..13u64 {
+        ids.push(sample_ids[i])
+        ts.push(base_ts + sample_ts_deltas[i])
+        strs.push(sample_strs[i].clone())
+        flags.push(sample_flags[i])
+        ints.push(sample_ints[i])
+        opts.push(sample_opts[i])
+        floats.push(sample_floats[i])
+    }
+
+    let cols = Vec.new<BlockColumn>()
+    cols.push(BlockColumn { col_id: 1u16, data: .I64Delta { values: ids } })
+    cols.push(BlockColumn { col_id: 2u16, data: .I64Delta2 { values: ts } })
+    cols.push(BlockColumn { col_id: 3u16, data: .DictStr { values: strs } })
+    cols.push(BlockColumn { col_id: 4u16, data: .BoolBitmap { values: flags } })
+    cols.push(BlockColumn { col_id: 5u16, data: .I32Delta { values: ints } })
+    cols.push(BlockColumn { col_id: 6u16, data: .OptI32 { values: opts } })
+    cols.push(BlockColumn { col_id: 7u16, data: .F64Raw { values: floats } })
+
+    let enc = encode_block(cols.view_of()) catch {
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() }
+        }
+    }
+    (enc, cols)
+}
+
+fn assert_col_eq(got: view ColumnData, want: view ColumnData) {
+    assert(got.kind() == want.kind())
+    match (got, want) {
+        (.I64Delta { values: a }, .I64Delta { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+        }
+        (.I64Delta2 { values: a }, .I64Delta2 { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+        }
+        (.DictStr { values: a }, .DictStr { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() {
+                assert(a[i] == b[i])
+            }
+        }
+        (.BoolBitmap { values: a }, .BoolBitmap { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+        }
+        (.I32Delta { values: a }, .I32Delta { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+        }
+        (.OptI32 { values: a }, .OptI32 { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+        }
+        (.F64Raw { values: a }, .F64Raw { values: b }) => {
+            assert(a.len() == b.len())
+            for i in 0..a.len() {
+                match (a[i], b[i]) {
+                    (.None, .None) => {}
+                    (.Some(x), .Some(y)) => {
+                        // Bit-exact verification preserves -0.0 vs +0.0 and exact NaN payload.
+                        assert(std.f64.to_bits(x) == std.f64.to_bits(y))
+                    }
+                    _ => assert(false)
+                }
+            }
+        }
+        _ => assert(false)
+    }
+}
+
+test "bcblk2 full block bit-exact round trip" {
+    let (enc, orig) = build_sample_block()
+    let decoded = decode_block(enc.payload.view_of(), enc.col_directory.view_of()) catch {
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            Vec.new<BlockColumn>()
+        }
+    }
+    assert(decoded.len() == orig.len())
+    for i in 0..orig.len() {
+        assert(decoded[i].col_id == orig[i].col_id)
+        assert_col_eq(decoded[i].data, orig[i].data)
+    }
+}
+
+test "bcblk2 single column detoast_attr_slice extraction" {
+    let (enc, orig) = build_sample_block()
+    let dir = parse_directory(enc.col_directory.view_of()) catch {
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            BlockDirectory { version: 0u16, row_count: 0u32, flags: 0u16, entries: Vec.new<DirEntry>() }
+        }
+    }
+    assert(dir.version == BCBLK2_VERSION)
+    assert(dir.row_count == 13u32)
+    assert(dir.entries.len() == 7u64)
+
+    // Verify every single column can be extracted via 1-indexed PG substring range
+    // and decoded completely independently with decode_column(slice, col_kind).
+    for i in 0..orig.len() {
+        let entry = dir.find_column(orig[i].col_id)
+        match entry {
+            .None => assert(false)
+            .Some(e) => {
+                let (pg_from, pg_len) = e.pg_substring_range()
+                assert(pg_from >= 1u64)
+                let start0 = pg_from - 1u64
+                let slice = enc.payload.view_range(start0, start0 + pg_len)
+                let col = decode_column(slice, e.kind) catch {
+                    err => {
+                        dbg(fmt_err(err))
+                        assert(false)
+                        ColumnData.BoolBitmap { values: Vec.new<bool>() }
+                    }
+                }
+                assert_col_eq(col, orig[i].data)
+
+                let col_by_id = decode_column_by_id(
+                    enc.payload.view_of(),
+                    enc.col_directory.view_of(),
+                    orig[i].col_id,
+                ) catch {
+                    err => {
+                        dbg(fmt_err(err))
+                        assert(false)
+                        ColumnData.BoolBitmap { values: Vec.new<bool>() }
+                    }
+                }
+                assert_col_eq(col_by_id, orig[i].data)
+            }
+        }
+    }
+}
+
+test "bcblk2 empty block and 0-row columns round trip" {
+    let empty_cols = Vec.new<BlockColumn>()
+    let enc0 = encode_block(empty_cols.view_of()) catch {
+        _ => { assert(false); EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() } }
+    }
+    let dec0 = decode_block(enc0.payload.view_of(), enc0.col_directory.view_of()) catch {
+        _ => { assert(false); Vec.new<BlockColumn>() }
+    }
+    assert(dec0.len() == 0u64)
+
+    let cols = Vec.new<BlockColumn>()
+    cols.push(BlockColumn { col_id: 10u16, data: .I64Delta { values: Vec.new<i64>() } })
+    cols.push(BlockColumn { col_id: 20u16, data: .I64Delta2 { values: Vec.new<i64>() } })
+    cols.push(BlockColumn { col_id: 30u16, data: .DictStr { values: Vec.new<Option<str>>() } })
+    cols.push(BlockColumn { col_id: 40u16, data: .BoolBitmap { values: Vec.new<bool>() } })
+    cols.push(BlockColumn { col_id: 50u16, data: .I32Delta { values: Vec.new<i32>() } })
+    cols.push(BlockColumn { col_id: 60u16, data: .OptI32 { values: Vec.new<Option<i32>>() } })
+    cols.push(BlockColumn { col_id: 70u16, data: .F64Raw { values: Vec.new<Option<f64>>() } })
+
+    let enc = encode_block(cols.view_of()) catch {
+        _ => { assert(false); EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() } }
+    }
+    let dec = decode_block(enc.payload.view_of(), enc.col_directory.view_of()) catch {
+        _ => { assert(false); Vec.new<BlockColumn>() }
+    }
+    assert(dec.len() == 7u64)
+    for i in 0..7u64 {
+        assert(dec[i].data.row_count() == 0u64)
+    }
+}
+
+test "bcblk2 compression effectiveness on monotonic telemetry batch" {
+    let n: u64 = 1024u64
+    let ids = Vec.with_capacity<i64>(n)
+    let ts = Vec.with_capacity<i64>(n)
+    let status = Vec.with_capacity<Option<str>>(n)
+    let flags = Vec.with_capacity<bool>(n)
+    let base_ts: i64 = 1_760_000_000_000_000i64
+    for i in 0..n {
+        ids.push(std.u64.to_i64(100_000u64 + i))
+        ts.push(base_ts + std.u64.to_i64(i * 1_000_000u64))
+        status.push(.Some(if (i & 3u64) == 0u64 { "OK" } else { "DELAYED" }))
+        flags.push((i & 1u64) == 0u64)
+    }
+    let cols = Vec.new<BlockColumn>()
+    cols.push(BlockColumn { col_id: 1u16, data: .I64Delta { values: ids } })
+    cols.push(BlockColumn { col_id: 2u16, data: .I64Delta2 { values: ts } })
+    cols.push(BlockColumn { col_id: 3u16, data: .DictStr { values: status } })
+    cols.push(BlockColumn { col_id: 4u16, data: .BoolBitmap { values: flags } })
+
+    let enc = encode_block(cols.view_of()) catch {
+        e => { dbg(fmt_err(e)); assert(false); EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() } }
+    }
+    // 1024 rows of (i64 + i64 + string + bool) is > 20 KB uncompressed; BCBLK2 packs it < 1 KB.
+    assert(enc.payload.len() < 1024u64)
+    assert(enc.col_directory.len() == 16u64 + 4u64 * 16u64)
+
+    let dec = decode_block(enc.payload.view_of(), enc.col_directory.view_of()) catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<BlockColumn>() }
+    }
+    for i in 0..cols.len() {
+        assert_col_eq(dec[i].data, cols[i].data)
+    }
+}
+
+test "bcblk2 rejects corrupt truncated and out-of-bounds payloads" {
+    let (enc, _) = build_sample_block()
+
+    // Empty and short directory
+    let empty: [u8; 0] = []
+    assert_err_decode_block(enc.payload.view_of(), empty, "empty dir must fail")
+    assert_err_decode_block(enc.payload.view_of(), enc.col_directory.view_range(0u64, 10u64), "short dir must fail")
+
+    // Bad magic
+    let bad_magic = enc.col_directory.clone()
+    bad_magic[0u64] = 0x58u8
+    assert_err_decode_block(enc.payload.view_of(), bad_magic.view_of(), "bad magic must fail")
+
+    // Unsupported version
+    let bad_ver = enc.col_directory.clone()
+    bad_ver[6u64] = 9u8
+    assert_err_decode_block(enc.payload.view_of(), bad_ver.view_of(), "bad version must fail")
+
+    // Unsupported flags
+    let bad_flags = enc.col_directory.clone()
+    bad_flags[14u64] = 1u8
+    assert_err_decode_block(enc.payload.view_of(), bad_flags.view_of(), "bad flags must fail")
+
+    // Trailing byte in directory
+    let trailing_dir = enc.col_directory.clone()
+    trailing_dir.push_byte(0u8)
+    assert_err_decode_block(enc.payload.view_of(), trailing_dir.view_of(), "trailing dir byte must fail")
+
+    // Truncated payload
+    assert_err_decode_block(
+        enc.payload.view_range(0u64, enc.payload.len() - 1u64),
+        enc.col_directory.view_of(),
+        "truncated payload must fail",
+    )
+
+    // Corrupted ZSTD bytes inside payload
+    let corrupt_payload = enc.payload.clone()
+    let mid = corrupt_payload.len() / 2u64
+    corrupt_payload[mid] = corrupt_payload[mid] ^ 0xffu8
+    assert_err_decode_block(corrupt_payload.view_of(), enc.col_directory.view_of(), "corrupt zstd must fail")
+
+    // Single-column decode on garbage / truncated slice
+    let garbage: [u8; 8] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 1u8, 2u8, 3u8, 4u8]
+    assert_err_decode_column(garbage, .I64Delta, "garbage slice must fail")
+    assert_err_decode_column(empty, .DictStr, "empty slice must fail")
+
+    // Out-of-bounds offset in directory
+    let oob_dir = enc.col_directory.clone()
+    oob_dir[20u64] = 0xffu8
+    oob_dir[21u64] = 0xffu8
+    oob_dir[22u64] = 0xffu8
+    oob_dir[23u64] = 0x7fu8
+    assert_err_decode_block(enc.payload.view_of(), oob_dir.view_of(), "oob offset must fail")
+
+    // Duplicate column id in directory
+    let dup_dir = enc.col_directory.clone()
+    dup_dir[32u64] = dup_dir[16u64]
+    dup_dir[33u64] = dup_dir[17u64]
+    assert_err_decode_block(enc.payload.view_of(), dup_dir.view_of(), "duplicate col_id must fail")
+
+    // Unknown column kind tag
+    let bad_kind = enc.col_directory.clone()
+    bad_kind[18u64] = 99u8
+    assert_err_decode_block(enc.payload.view_of(), bad_kind.view_of(), "unknown col kind must fail")
+
+    // Unsupported codec tag
+    let bad_codec = enc.col_directory.clone()
+    bad_codec[19u64] = 7u8
+    assert_err_decode_block(enc.payload.view_of(), bad_codec.view_of(), "unsupported codec must fail")
+}
+
+test "bcblk2 enforces limits on untrusted decode" {
+    let (enc, _) = build_sample_block()
+    let tight = Limits {
+        max_rows: 5u64
+        max_cols: 64u64
+        max_uncompressed_bytes: 1_000_000u64
+        max_dict_entries: 64u64
+        max_string_bytes: 1024u64
+        max_json_depth: 32u64
+    }
+    let failed = false
+    let _ = decode_block_with_limits(enc.payload.view_of(), enc.col_directory.view_of(), tight) catch {
+        Error.TooManyRows { .. } => {
+            failed = true
+            Vec.new<BlockColumn>()
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            Vec.new<BlockColumn>()
+        }
+    }
+    assert(failed)
+
+    let tight_bytes = Limits {
+        max_rows: 1024u64
+        max_cols: 64u64
+        max_uncompressed_bytes: 4u64
+        max_dict_entries: 64u64
+        max_string_bytes: 1024u64
+        max_json_depth: 32u64
+    }
+    let failed_bytes = false
+    let _ = decode_block_with_limits(enc.payload.view_of(), enc.col_directory.view_of(), tight_bytes) catch {
+        Error.PayloadTooLarge { .. } => {
+            failed_bytes = true
+            Vec.new<BlockColumn>()
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            Vec.new<BlockColumn>()
+        }
+    }
+    assert(failed_bytes)
+}
+
+test "bcblk2 encodes duplicate column id and row mismatch errors" {
+    let a = Vec.new<i64>()
+    a.push(1i64)
+    let b = Vec.new<i64>()
+    b.push(1i64)
+    b.push(2i64)
+
+    let cols_mismatch = Vec.new<BlockColumn>()
+    cols_mismatch.push(BlockColumn { col_id: 1u16, data: .I64Delta { values: a.clone() } })
+    cols_mismatch.push(BlockColumn { col_id: 2u16, data: .I64Delta { values: b } })
+    let saw_mismatch = false
+    let _ = encode_block(cols_mismatch.view_of()) catch {
+        Error.RowCountMismatch { .. } => {
+            saw_mismatch = true
+            EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() }
+        }
+    }
+    assert(saw_mismatch)
+
+    let cols_dup = Vec.new<BlockColumn>()
+    cols_dup.push(BlockColumn { col_id: 5u16, data: .I64Delta { values: a.clone() } })
+    cols_dup.push(BlockColumn { col_id: 5u16, data: .I64Delta { values: a } })
+    let saw_dup = false
+    let _ = encode_block(cols_dup.view_of()) catch {
+        Error.DuplicateColumnId { .. } => {
+            saw_dup = true
+            EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() }
+        }
+    }
+    assert(saw_dup)
+}
+
+fn make_row(
+    id: Option<i64>,
+    ts: Option<i64>,
+    label: Option<str>,
+    score: Option<f64>,
+    active: Option<bool>,
+    meta_json: Option<str>,
+) -> CanonicalRow {
+    let r = CanonicalRow.new()
+    r.push_i64(id)
+    r.push_timestamptz(ts)
+    r.push_text(label) catch { _ => assert(false) }
+    r.push_f64(score)
+    r.push_bool(active)
+    r.push_jsonb(meta_json) catch { _ => assert(false) }
+    r
+}
+
+test "h128 order invariance and group inverse" {
+    let r1 = make_row(.Some(1i64), .Some(1000i64), .Some("a"), .Some(1.5), .Some(true), .Some("{\"k\":1}"))
+    let r2 = make_row(.Some(2i64), .Some(2000i64), .Some("b"), .Some(-2.5), .Some(false), .Some("{\"k\":2}"))
+    let r3 = make_row(.Some(3i64), .None, .Some("🚄"), .None, .None, .None)
+
+    let h_abc = MultisetHash128.zero()
+    h_abc.update_row(r1)
+    h_abc.update_row(r2)
+    h_abc.update_row(r3)
+
+    let h_cba = MultisetHash128.zero()
+    h_cba.update_row(r3)
+    h_cba.update_row(r2)
+    h_cba.update_row(r1)
+
+    let h_bca = MultisetHash128.zero()
+    h_bca.update_row(r2)
+    h_bca.update_row(r3)
+    h_bca.update_row(r1)
+
+    assert(h_abc == h_cba)
+    assert(h_abc == h_bca)
+
+    // Remove r2 and verify equality with {r1, r3}.
+    let h_minus = MultisetHash128 { hi: h_abc.hi, lo: h_abc.lo }
+    h_minus.remove(r2.as_bytes())
+    let h_ac = MultisetHash128.zero()
+    h_ac.update_row(r1)
+    h_ac.update_row(r3)
+    assert(h_minus == h_ac)
+
+    // Serialization round-trip (16 LE bytes + 32 hex chars).
+    let raw = h_abc.to_le_bytes()
+    let restored = MultisetHash128.from_le_bytes(raw) catch {
+        _ => { assert(false); MultisetHash128.zero() }
+    }
+    assert(restored == h_abc)
+    assert(std.bytes.of_str(h_abc.to_hex()).len() == 32u64)
+}
+
+test "h128 carry wraparound modulo 2^128" {
+    let a = MultisetHash128 { hi: 0x0000_0000_0000_0001u64, lo: 0xffff_ffff_ffff_ffffu64 }
+    let b = MultisetHash128 { hi: 0x0000_0000_0000_0002u64, lo: 0x0000_0000_0000_0005u64 }
+    let sum = MultisetHash128.add(a, b)
+    assert(sum.lo == 4u64)
+    assert(sum.hi == 4u64)
+    assert(MultisetHash128.sub(sum, b) == a)
+    assert(MultisetHash128.sub(sum, a) == b)
+
+    let max = MultisetHash128 { hi: 0xffff_ffff_ffff_ffffu64, lo: 0xffff_ffff_ffff_ffffu64 }
+    let one = MultisetHash128 { hi: 0u64, lo: 1u64 }
+    let wrapped = MultisetHash128.add(max, one)
+    assert(wrapped == MultisetHash128.zero())
+    assert(MultisetHash128.sub(wrapped, one) == max)
+}
+
+test "h128 duplicate sensitivity defeats bit_xor cancellation" {
+    let a = make_row(.Some(10i64), .Some(100i64), .Some("dup-A"), .Some(1.0), .Some(true), .None)
+    let b = make_row(.Some(20i64), .Some(200i64), .Some("dup-B"), .Some(2.0), .Some(false), .None)
+
+    let h_aa = MultisetHash128.zero()
+    h_aa.update_row(a)
+    h_aa.update_row(a)
+
+    let h_bb = MultisetHash128.zero()
+    h_bb.update_row(b)
+    h_bb.update_row(b)
+
+    // With BIT_XOR both [A, A] and [B, B] collapse to 0; with additive H128 they differ and are non-zero.
+    assert(h_aa != MultisetHash128.zero())
+    assert(h_bb != MultisetHash128.zero())
+    assert(h_aa != h_bb)
+}
+
+test "h128 null vs empty string and zero distinctness" {
+    let r_null = CanonicalRow.new()
+    r_null.push_text(.None) catch { _ => assert(false) }
+
+    let r_empty = CanonicalRow.new()
+    r_empty.push_text(.Some("")) catch { _ => assert(false) }
+
+    assert(r_null.as_bytes().len() == 1u64)
+    assert(r_empty.as_bytes().len() == 5u64)
+    assert(MultisetHash128.hash_row(r_null.as_bytes()) != MultisetHash128.hash_row(r_empty.as_bytes()))
+
+    let r_null_i64 = CanonicalRow.new()
+    r_null_i64.push_i64(.None)
+    let r_zero_i64 = CanonicalRow.new()
+    r_zero_i64.push_i64(.Some(0i64))
+    assert(MultisetHash128.hash_row(r_null_i64.as_bytes()) != MultisetHash128.hash_row(r_zero_i64.as_bytes()))
+
+    let r_null_bool = CanonicalRow.new()
+    r_null_bool.push_bool(.None)
+    let r_false_bool = CanonicalRow.new()
+    r_false_bool.push_bool(.Some(false))
+    assert(MultisetHash128.hash_row(r_null_bool.as_bytes()) != MultisetHash128.hash_row(r_false_bool.as_bytes()))
+}
+
+test "h128 float canonicalization neg zero and all nan patterns" {
+    let pos_zero = CanonicalRow.new()
+    pos_zero.push_f64(.Some(0.0))
+    let neg_zero = CanonicalRow.new()
+    neg_zero.push_f64(.Some(-0.0))
+    assert(MultisetHash128.hash_row(pos_zero.as_bytes()) == MultisetHash128.hash_row(neg_zero.as_bytes()))
+
+    let nan_quiet = CanonicalRow.new()
+    nan_quiet.push_f64(.Some(std.f64.from_bits(0x7ff8_0000_0000_0000u64)))
+    let nan_payload = CanonicalRow.new()
+    nan_payload.push_f64(.Some(std.f64.from_bits(0x7ff8_dead_beef_1234u64)))
+    let nan_neg = CanonicalRow.new()
+    nan_neg.push_f64(.Some(std.f64.from_bits(0xfff8_0000_0000_0001u64)))
+    let nan_sig = CanonicalRow.new()
+    nan_sig.push_f64(.Some(std.f64.from_bits(0x7ff0_0000_0000_0001u64)))
+
+    let h_nan = MultisetHash128.hash_row(nan_quiet.as_bytes())
+    assert(MultisetHash128.hash_row(nan_payload.as_bytes()) == h_nan)
+    assert(MultisetHash128.hash_row(nan_neg.as_bytes()) == h_nan)
+    assert(MultisetHash128.hash_row(nan_sig.as_bytes()) == h_nan)
+}
+
+test "h128 jcs key order whitespace number and escape invariance" {
+    let j1 = canonicalize_json("{\"b\":1,\"a\":2}") catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<u8>() }
+    }
+    let j2 = canonicalize_json("  { \"a\" : 2 , \"b\" : 1 }  ") catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<u8>() }
+    }
+    assert(bytes_to_str(j1.view_of()) == "{\"a\":2,\"b\":1}")
+    assert(bytes_to_str(j2.view_of()) == "{\"a\":2,\"b\":1}")
+
+    let r1 = make_row(.Some(1i64), .Some(0i64), .Some("j"), .Some(0.0), .Some(true), .Some("{\"b\":1,\"a\":2}"))
+    let r2 = make_row(.Some(1i64), .Some(0i64), .Some("j"), .Some(-0.0), .Some(true), .Some("{ \"a\": 2.0, \"b\": 1e0 }"))
+    assert(MultisetHash128.hash_row(r1.as_bytes()) == MultisetHash128.hash_row(r2.as_bytes()))
+
+    // Nested objects, duplicate key (last wins for PG jsonb parity), -0 -> 0, \u0041 -> A.
+    let j3 = canonicalize_json("{\"z\":[{\"d\":-0.0,\"c\":true},null],\"\\u0041\":1,\"A\":2}") catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<u8>() }
+    }
+    assert(bytes_to_str(j3.view_of()) == "{\"A\":2,\"z\":[{\"c\":true,\"d\":0},null]}")
+
+    // Invalid JSON inputs fail cleanly with typed Error.
+    assert_err_json("", "empty json must fail")
+    assert_err_json("{\"a\":1} trailing", "trailing bytes must fail")
+    assert_err_json("{\"a\":01}", "leading zero must fail")
+    assert_err_json("{\"a\":}", "missing value must fail")
+    assert_err_json("{\"a\":\"\\uD800\"}", "lone high surrogate must fail")
+
+    // Excessive nesting fails cleanly with JsonDepthExceeded.
+    let deep = Vec.new<u8>()
+    for _ in 0..200u64 { deep.push_byte(0x5bu8) }
+    for _ in 0..200u64 { deep.push_byte(0x5du8) }
+    let saw_depth = false
+    let _ = canonicalize_json_bytes(deep.view_of(), 64u64) catch {
+        Error.JsonDepthExceeded { .. } => {
+            saw_depth = true
+            Vec.new<u8>()
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(saw_depth)
+}
+
+test "bcblk2 raw bit-exact hash preserves neg zero nan and raw json bytes" {
+    let f_neg = Vec.new<Option<f64>>()
+    f_neg.push(.Some(-0.0))
+    f_neg.push(.Some(std.f64.from_bits(0x7ff8_dead_beef_0001u64)))
+    f_neg.push(.None)
+
+    let f_pos = Vec.new<Option<f64>>()
+    f_pos.push(.Some(0.0))
+    f_pos.push(.Some(std.f64.from_bits(0x7ff8_dead_beef_0001u64)))
+    f_pos.push(.None)
+
+    let s_raw1 = Vec.new<Option<str>>()
+    s_raw1.push(.Some("  { \"b\" : 1 , \"a\" : 2 }  "))
+    s_raw1.push(.Some(""))
+    s_raw1.push(.None)
+
+    let s_raw2 = Vec.new<Option<str>>()
+    s_raw2.push(.Some("{\"a\":2,\"b\":1}"))
+    s_raw2.push(.Some(""))
+    s_raw2.push(.None)
+
+    let cols1 = Vec.new<BlockColumn>()
+    cols1.push(BlockColumn { col_id: 1u16, data: .F64Raw { values: f_neg } })
+    cols1.push(BlockColumn { col_id: 2u16, data: .DictStr { values: s_raw1 } })
+
+    let cols2 = Vec.new<BlockColumn>()
+    cols2.push(BlockColumn { col_id: 1u16, data: .F64Raw { values: f_pos } })
+    cols2.push(BlockColumn { col_id: 2u16, data: .DictStr { values: s_raw2 } })
+
+    let enc1 = encode_block(cols1.view_of()) catch {
+        e => { dbg(fmt_err(e)); assert(false); EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() } }
+    }
+    let dec1 = decode_block(enc1.payload.view_of(), enc1.col_directory.view_of()) catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<BlockColumn>() }
+    }
+
+    // RawBitExactHash matches identically before and after BCBLK2 round-trip.
+    assert(RawBitExactHash.hash_columns(cols1.view_of()) == RawBitExactHash.hash_columns(dec1.view_of()))
+    assert(std.bytes.of_str(RawBitExactHash.hash_block(enc1.payload.view_of(), enc1.col_directory.view_of()).to_hex()).len() == 64u64)
+
+    // -0.0 MUST stay -0.0 (0x8000_0000_0000_0000) and raw JSON MUST keep exact whitespace/key order.
+    match dec1[0u64].data {
+        .F64Raw { values } => {
+            match values[0u64] {
+                .Some(x) => assert(std.f64.to_bits(x) == 0x8000_0000_0000_0000u64)
+                .None => assert(false)
+            }
+            match values[1u64] {
+                .Some(x) => assert(std.f64.to_bits(x) == 0x7ff8_dead_beef_0001u64)
+                .None => assert(false)
+            }
+            assert(values[2u64] == .None)
+        }
+        _ => assert(false)
+    }
+    match dec1[1u64].data {
+        .DictStr { values } => {
+            assert(values[0u64] == .Some("  { \"b\" : 1 , \"a\" : 2 }  "))
+            assert(values[1u64] == .Some(""))
+            assert(values[2u64] == .None)
+        }
+        _ => assert(false)
+    }
+
+    // RawBitExactHash distinguishes -0.0 vs +0.0 and raw JSON formatting differences!
+    assert(RawBitExactHash.hash_column(cols1[0u64]) != RawBitExactHash.hash_column(cols2[0u64]))
+    assert(RawBitExactHash.hash_column(cols1[1u64]) != RawBitExactHash.hash_column(cols2[1u64]))
+    assert(RawBitExactHash.hash_columns(cols1.view_of()) != RawBitExactHash.hash_columns(cols2.view_of()))
+}
+
+priv fn zstd_wrap_for_test(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 17u64
+        checksum: true
+        content_size: .Some(raw.len())
+    }
+    let enc = std.compress.zstd.Encoder.with_options(opts)
+    enc.push(raw, mut out)
+    enc.finish(mut out) catch {
+        _ => assert(false)
+    }
+    out
+}
+
+test "bcblk2 rejects adversarial corrupt inner column streams" {
+    // 1. BoolBitmap with non-zero trailing padding bit (row_count=3, byte=0b1000_0101).
+    let bad_bm = Vec.new<u8>()
+    bad_bm.push_u32_le(3u32)
+    bad_bm.push_byte(0x85u8)
+    let bad_bm_z = zstd_wrap_for_test(bad_bm.view_of())
+    let saw_pad = false
+    let _ = decode_column(bad_bm_z.view_of(), .BoolBitmap) catch {
+        Error.BadBitmapPadding => {
+            saw_pad = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_pad)
+
+    // 2. DictStr with invalid UTF-8 bytes in dictionary entry.
+    let bad_utf8 = Vec.new<u8>()
+    bad_utf8.push_u32_le(1u32)
+    bad_utf8.push_byte(0u8) // has_nulls = false
+    bad_utf8.push_u32_le(1u32) // dict_len = 1
+    bad_utf8.push_u32_le(2u32) // str len = 2
+    bad_utf8.push_byte(0xffu8)
+    bad_utf8.push_byte(0xfeu8)
+    bad_utf8.push_byte(0u8) // index 0
+    let bad_utf8_z = zstd_wrap_for_test(bad_utf8.view_of())
+    let saw_utf8 = false
+    let _ = decode_column(bad_utf8_z.view_of(), .DictStr) catch {
+        Error.InvalidUtf8 => {
+            saw_utf8 = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_utf8)
+
+    // 3. DictStr with out-of-range dictionary index.
+    let bad_idx = Vec.new<u8>()
+    bad_idx.push_u32_le(1u32)
+    bad_idx.push_byte(0u8)
+    bad_idx.push_u32_le(1u32)
+    bad_idx.push_u32_le(1u32)
+    bad_idx.push_byte(0x61u8) // "a"
+    bad_idx.push_byte(5u8) // invalid index 5 >= 1
+    let bad_idx_z = zstd_wrap_for_test(bad_idx.view_of())
+    let saw_idx = false
+    let _ = decode_column(bad_idx_z.view_of(), .DictStr) catch {
+        Error.InvalidDictIndex { .. } => {
+            saw_idx = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_idx)
+
+    // 4. OptI32 with mismatched non-null count header.
+    let bad_opt = Vec.new<u8>()
+    bad_opt.push_u32_le(2u32)
+    bad_opt.push_byte(0x01u8) // 1 non-null
+    bad_opt.push_u32_le(2u32) // lies: claims 2
+    let bad_opt_z = zstd_wrap_for_test(bad_opt.view_of())
+    let saw_nn = false
+    let _ = decode_column(bad_opt_z.view_of(), .OptI32) catch {
+        Error.NonNullCountMismatch { .. } => {
+            saw_nn = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_nn)
+
+    // 5. I64Delta with trailing garbage byte and overflowing varint.
+    let bad_trail = Vec.new<u8>()
+    bad_trail.push_u32_le(1u32)
+    bad_trail.push_u64_le(42u64)
+    bad_trail.push_byte(0x00u8) // extra byte
+    let bad_trail_z = zstd_wrap_for_test(bad_trail.view_of())
+    let saw_trail = false
+    let _ = decode_column(bad_trail_z.view_of(), .I64Delta) catch {
+        Error.TrailingBytes => {
+            saw_trail = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_trail)
+
+    let bad_vi = Vec.new<u8>()
+    bad_vi.push_u32_le(2u32)
+    bad_vi.push_u64_le(0u64)
+    for _ in 0..11u64 {
+        bad_vi.push_byte(0x80u8)
+    }
+    let bad_vi_z = zstd_wrap_for_test(bad_vi.view_of())
+    let saw_vi = false
+    let _ = decode_column(bad_vi_z.view_of(), .I64Delta) catch {
+        Error.BadVarint => {
+            saw_vi = true
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+        e => {
+            dbg(fmt_err(e))
+            assert(false)
+            ColumnData.BoolBitmap { values: Vec.new<bool>() }
+        }
+    }
+    assert(saw_vi)
+}
+
+test "bcblk2 bitmap boundary row counts and max_rows bound" {
+    let counts: [u64; 6] = [1u64, 7u64, 8u64, 9u64, 15u64, 17u64]
+    for ci in 0..6u64 {
+        let n = counts[ci]
+        let bools = Vec.with_capacity<bool>(n)
+        let opts = Vec.with_capacity<Option<i32>>(n)
+        let strs = Vec.with_capacity<Option<str>>(n)
+        let flts = Vec.with_capacity<Option<f64>>(n)
+        for i in 0..n {
+            bools.push((i % 3u64) != 0u64)
+            opts.push(if (i % 2u64) == 0u64 { .Some(std.u64.to_i32(i) - 5i32) } else { .None })
+            strs.push(if (i % 4u64) == 0u64 { .None } else { .Some("ok") })
+            flts.push(if (i % 5u64) == 0u64 { .None } else { .Some(if i == 1u64 { -0.0 } else { 1.25 }) })
+        }
+        let cols = Vec.new<BlockColumn>()
+        cols.push(BlockColumn { col_id: 1u16, data: .BoolBitmap { values: bools } })
+        cols.push(BlockColumn { col_id: 2u16, data: .OptI32 { values: opts } })
+        cols.push(BlockColumn { col_id: 3u16, data: .DictStr { values: strs } })
+        cols.push(BlockColumn { col_id: 4u16, data: .F64Raw { values: flts } })
+
+        let enc = encode_block(cols.view_of()) catch {
+            e => { dbg(fmt_err(e)); assert(false); EncodedBlock { payload: Vec.new<u8>(), col_directory: Vec.new<u8>() } }
+        }
+        let dec = decode_block(enc.payload.view_of(), enc.col_directory.view_of()) catch {
+            e => { dbg(fmt_err(e)); assert(false); Vec.new<BlockColumn>() }
+        }
+        assert(RawBitExactHash.hash_columns(cols.view_of()) == RawBitExactHash.hash_columns(dec.view_of()))
+    }
+}
+
+test "h128 jcs rfc8785 utf16 code unit key order" {
+    // U+1F600 ('😀') encodes in UTF-16 as 0xD83D 0xDE00, which sorts BEFORE
+    // U+E000 (0xE000) in RFC 8785 even though UTF-8 bytes say 0xEE < 0xF0.
+    let canon = canonicalize_json("{\"\\uE000\":1,\"\\uD83D\\uDE00\":2}") catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<u8>() }
+    }
+    let canon2 = canonicalize_json("{\"😀\":2,\"\u{e000}\":1}") catch {
+        e => { dbg(fmt_err(e)); assert(false); Vec.new<u8>() }
+    }
+    let expected = "{\"😀\":2,\"\u{e000}\":1}"
+    assert(bytes_to_str(canon.view_of()) == expected)
+    assert(bytes_to_str(canon2.view_of()) == expected)
+}
+
+test "h128 shuffled 200 row multiset invariance and full cancellation" {
+    let n: u64 = 200u64
+    let rows = Vec.with_capacity<Vec<u8>>(n)
+    for i in 0..n {
+        let r = CanonicalRow.new()
+        r.push_i64(.Some(std.u64.to_i64(i % 40u64))) // intentional duplicates
+        r.push_timestamptz(if (i % 7u64) == 0u64 { .None } else { .Some(std.u64.to_i64(i) - 100i64) })
+        r.push_text(if (i % 5u64) == 0u64 { .Some("") } else { .Some("train") }) catch { _ => assert(false) }
+        r.push_f64(if (i % 3u64) == 0u64 { .Some(-0.0) } else { .Some(0.0) })
+        r.push_bool(.Some((i & 1u64) == 0u64))
+        rows.push(r.into_bytes())
+    }
+
+    let h_fwd = MultisetHash128.zero()
+    let h_rev = MultisetHash128.zero()
+    let h_shuf = MultisetHash128.zero()
+
+    for i in 0..n {
+        h_fwd.update(rows[i].view_of())
+        h_rev.update(rows[n - 1u64 - i].view_of())
+        // Coprime stride 73 mod 200 visits every index exactly once in shuffled order.
+        let si = (i * 73u64 + 19u64) % n
+        h_shuf.update(rows[si].view_of())
+    }
+
+    assert(h_fwd == h_rev)
+    assert(h_fwd == h_shuf)
+    assert(h_fwd != MultisetHash128.zero())
+
+    for i in 0..n {
+        h_shuf.remove(rows[i].view_of())
+    }
+    assert(h_shuf == MultisetHash128.zero())
+}
