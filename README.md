@@ -1,6 +1,6 @@
 # pgcblock
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-pgcblock.svg)](https://bloodpkg.org/pkg/tedin7/blood-pgcblock/)
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/pgcblock.svg)](https://bloodpkg.org/pkg/tedin7/pgcblock/)
 
 Pure-Blood, zero-FFI, capability-free (`caps: []`) library implementing:
 
@@ -12,7 +12,7 @@ Independent project, not part of Blood.
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-pgcblock@v0.1.1 --name=pgcblock
+blood pkg add github:tedin7/pgcblock@v0.1.1 --name=pgcblock
 ```
 
 ## Usage
