@@ -1,3 +1,18 @@
+<p align="center">
+  <a href="https://tedin7.github.io/pgcblock/">
+    <img src="site/headline.png" alt="pgcblock" width="838">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/pgcblock/"><strong>Website</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="skills/pgcblock/SKILL.md">Agent Skill</a> ·
+  <a href="JOIN.md">Join</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
 # pgcblock
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/pgcblock.svg)](https://bloodpkg.org/pkg/tedin7/pgcblock/)
@@ -75,3 +90,19 @@ blood lint .
 MIT — see [LICENSE](LICENSE).
 
 Developed with AI assistance.
+
+---
+
+## Agent Skill
+
+Give your coding agent exact knowledge of `pgcblock`:
+
+```sh
+npx skills add tedin7/pgcblock
+```
+
+## Help build it
+
+Pick an open issue at [https://github.com/tedin7/pgcblock/issues](https://github.com/tedin7/pgcblock/issues) or read [JOIN.md](JOIN.md), then send your agent:
+
+> Clone `https://github.com/tedin7/pgcblock`, install the skill (`npx skills add tedin7/pgcblock`), read `AGENTS.md`, pick an open `good first issue`, implement the smallest tested fix (`blood check && blood test`), and open a PR summary.

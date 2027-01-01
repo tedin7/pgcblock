@@ -1,0 +1,29 @@
+# pgcblock
+
+> Pure-Blood, zero-FFI (`caps: []`) BCBLK2 columnar ZSTD micro-block codec for PostgreSQL STORAGE EXTERNAL slicing plus 128-bit additive BLAKE3 multiset hashing (H128).
+
+- Homepage: https://tedin7.github.io/pgcblock/
+- Repository: https://github.com/tedin7/pgcblock
+- Latest tag: v0.1.1
+- License: MIT.
+
+## Install
+
+```sh
+blood pkg add github:tedin7/pgcblock@v0.1.1 --name=pgcblock
+```
+
+## Verify
+
+```sh
+blood check && blood test
+```
+
+## Key Docs
+
+- [README](https://github.com/tedin7/pgcblock/blob/main/README.md)
+- [Agent Skill](https://github.com/tedin7/pgcblock/blob/main/skills/pgcblock/SKILL.md)
+- [Contributing](https://github.com/tedin7/pgcblock/blob/main/CONTRIBUTING.md)
+- [Join](https://github.com/tedin7/pgcblock/blob/main/JOIN.md)
+- [Roadmap](https://github.com/tedin7/pgcblock/blob/main/docs/ROADMAP.md)
+- [Security](https://github.com/tedin7/pgcblock/blob/main/SECURITY.md)
