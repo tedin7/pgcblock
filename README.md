@@ -17,6 +17,15 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/pgcblock.svg)](https://bloodpkg.org/pkg/tedin7/pgcblock/)
 
+<p align="center">
+  <a href="https://tedin7.github.io/pgcblock/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="pgcblock live demo preview">
+    </picture>
+  </a>
+</p>
+
 Pure-Blood, zero-FFI, capability-free (`caps: []`) library implementing:
 
 1. **`BCBLK2` per-column ZSTD micro-block codec** (`codec.blood`) with an inline column directory designed for PostgreSQL `STORAGE EXTERNAL` single-column slicing (`SELECT substring(payload FROM off FOR len)` / `detoast_attr_slice`).
